@@ -166,7 +166,7 @@ pub async fn periodic_update(app_config: AppConfig) {
 /// If it fails to update the bang cache.
 pub async fn update_bangs(app_config: &AppConfig) -> anyhow::Result<()> {
     let cache_path = std::env::temp_dir().join("bang-cache.json");
-    let cache_age_limit = Duration::from_secs(24 * 60 * 60);
+    let cache_age_limit = Duration::from_hours(24);
 
     if let Ok(metadata) = std::fs::metadata(&cache_path)
         && let Ok(modified) = metadata.modified()

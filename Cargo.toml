@@ -2,7 +2,7 @@
 name = "redirector"
 description = "A simple URL redirector"
 license = "GPL-3.0"
-version = "0.7.3"
+version = "0.7.4"
 edition = "2024"
 
 [dependencies]
@@ -14,20 +14,14 @@ reqwest = { version = "0.13", features = ["json"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1", features = ["full"] }
-toml = "0.9"
+toml = "1.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 urlencoding = "2.1"
 parking_lot = "0.12"
 heck = "0.5.0"
-memchr = "2.7"
-tower-http = { version = "0.6", features = [
-    "trace",
-    "compression-br",
-    "compression-deflate",
-    "compression-gzip",
-    "compression-zstd",
-] }
+memchr = "2.8"
+tower-http = { version = "0.6", features = ["trace", "compression-full"] }
 
 [profile.release]
 strip = true
@@ -36,7 +30,7 @@ codegen-units = 1
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
-rand = "0.9"
+rand = "0.10"
 divan = "0.1"
 
 [[bench]]
@@ -136,6 +130,8 @@ rc_mutex = "warn"
 rc_buffer = "warn"
 # prefer using pattern matching
 string_lit_chars_any = "warn"
+# async introduces overhead, so avoid it when not needed
+unused_async = "warn"
 
 # == readability ==
 
