@@ -1,7 +1,7 @@
 use divan::Bencher;
-use rand::Rng as _;
+use rand::RngExt as _;
 use rand::prelude::IndexedRandom as _;
-use redirector::config::AppConfig;
+use redirector::config::{AppConfig, AppState};
 use redirector::{get_bang, resolve, update_bangs};
 use tracing::{Level, error};
 
@@ -15,22 +15,22 @@ fn main() {
 
 #[divan::bench(sample_count = 10_000)]
 fn resolve_plain_query(bencher: Bencher) {
-    let config = create_config();
-    bencher.bench(|| resolve(&config, "just a regular search query"));
+    let state = create_state();
+    bencher.bench(|| resolve(&state, "just a regular search query"));
 }
 
 #[divan::bench(sample_count = 10_000)]
 fn resolve_query_with_bang(bencher: Bencher) {
-    let config = create_config();
-    bencher.bench(|| resolve(&config, "!gh just a regular search query"));
+    let state = create_state();
+    bencher.bench(|| resolve(&state, "!gh just a regular search query"));
 }
 
 #[divan::bench(sample_count = 10_000)]
 fn resolve_random_generated_query(bencher: Bencher) {
-    let config = create_config();
+    let state = create_state();
     bencher
         .with_inputs(generate_random_query)
-        .bench_values(|query| resolve(&config, &query));
+        .bench_values(|query| resolve(&state, &query));
 }
 
 #[divan::bench(sample_count = 10_000)]
@@ -42,14 +42,14 @@ fn get_bang_random(bencher: Bencher) {
         });
 }
 
-fn create_config() -> AppConfig {
+fn create_state() -> AppState {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let config = AppConfig::default();
-        if let Err(e) = update_bangs(&config).await {
+        let state = AppState::new(AppConfig::default());
+        if let Err(e) = update_bangs(&state, false).await {
             error!("Failed to update bangs: {e}");
         }
-        config
+        state
     })
 }
 
@@ -86,25 +86,19 @@ fn generate_random_query() -> String {
     ];
 
     let mut rng = rand::rng();
-    let include_bang: bool = rng.random_bool(0.5);
+    let include_bang: bool = rng.random::<bool>();
     if include_bang {
         // Choose a bang command from the array.
         let bang = bang_commands.choose(&mut rng).unwrap();
         let num_words = rng.random_range(2..=5);
-        let mut selected_words: Vec<&str> = words
-            .choose_multiple(&mut rng, num_words)
-            .copied()
-            .collect();
+        let mut selected_words: Vec<&str> = words.sample(&mut rng, num_words).copied().collect();
         // Insert bang into a random position.
         let insert_index = rng.random_range(0..=selected_words.len());
         selected_words.insert(insert_index, bang);
         selected_words.join(" ")
     } else {
         let num_words = rng.random_range(2..=5);
-        let selected_words: Vec<&str> = words
-            .choose_multiple(&mut rng, num_words)
-            .copied()
-            .collect();
+        let selected_words: Vec<&str> = words.sample(&mut rng, num_words).copied().collect();
         selected_words.join(" ")
     }
 }

@@ -1,7 +1,7 @@
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
-use rand::Rng as _;
+use rand::RngExt as _;
 use rand::prelude::IndexedRandom as _;
-use redirector::config::AppConfig;
+use redirector::config::{AppConfig, AppState};
 use redirector::{get_bang, resolve, update_bangs};
 use tracing::{Level, error};
 
@@ -27,7 +27,7 @@ fn generate_random_query() -> String {
         "error",
         "lock",
         "cache",
-        "config",
+        "&state",
         "update",
         "regex",
         "network",
@@ -43,48 +43,42 @@ fn generate_random_query() -> String {
         // Choose a bang command from the array.
         let bang = bang_commands.choose(&mut rng).unwrap();
         let num_words = rng.random_range(2..=5);
-        let mut selected_words: Vec<&str> = words
-            .choose_multiple(&mut rng, num_words)
-            .copied()
-            .collect();
+        let mut selected_words: Vec<&str> = words.sample(&mut rng, num_words).copied().collect();
         // Insert bang into a random position.
         let insert_index = rng.random_range(0..=selected_words.len());
         selected_words.insert(insert_index, bang);
         selected_words.join(" ")
     } else {
         let num_words = rng.random_range(2..=5);
-        let selected_words: Vec<&str> = words
-            .choose_multiple(&mut rng, num_words)
-            .copied()
-            .collect();
+        let selected_words: Vec<&str> = words.sample(&mut rng, num_words).copied().collect();
         selected_words.join(" ")
     }
 }
 
-fn create_config() -> AppConfig {
+fn create_state() -> AppState {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let config = AppConfig::default();
-        if let Err(e) = update_bangs(&config).await {
+        let state = AppState::new(AppConfig::default());
+        if let Err(e) = update_bangs(&state, false).await {
             error!("Failed to update bangs: {e}");
         }
-        config
+        state
     })
 }
 
 fn benchmark_resolve(c: &mut Criterion) {
-    let config = create_config();
+    let state = create_state();
 
     c.bench_function("resolve plain query", |b| {
-        b.iter(|| resolve(&config, "just a regular search query"));
+        b.iter(|| resolve(&state, "just a regular search query"));
     });
     c.bench_function("resolve query with bang", |b| {
-        b.iter(|| resolve(&config, "!gh just a regular search query"));
+        b.iter(|| resolve(&state, "!gh just a regular search query"));
     });
     c.bench_function("resolve random generated query", |b| {
         b.iter_batched(
             generate_random_query,
-            |query| resolve(&config, &query),
+            |query| resolve(&state, &query),
             BatchSize::SmallInput,
         );
     });

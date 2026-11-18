@@ -1,5 +1,6 @@
 use std::env;
 use std::fmt::Write as _;
+use std::net::SocketAddr;
 use std::process::{Command, Stdio, exit};
 use std::time::{Duration, Instant};
 
@@ -9,7 +10,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect};
 use heck::ToTitleCase as _;
 use redirector::config::{AppState, append_file_config, reload_config};
-use redirector::{BANG_CACHE, resolve};
+use redirector::resolve;
 use reqwest::Client;
 use reqwest::header::HOST;
 use serde::Deserialize;
@@ -39,7 +40,7 @@ pub async fn handler(
         || Redirect::to("/bangs"),
         |query| {
             let start = Instant::now();
-            let redirect_url = resolve(&app_state.get_config(), &query);
+            let redirect_url = resolve(&app_state, &query);
             debug!("Request completed in {:?}", start.elapsed());
             info!("Redirecting '{query}' to '{redirect_url}'.");
             Redirect::to(&redirect_url)
@@ -59,28 +60,39 @@ pub async fn list_bangs(State(app_state): State<AppState>) -> Html<String> {
     );
     html += format!(r#"<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><link rel="search" type="application/opensearchdescription+xml" title="{pkg_name}" href="/opensearch.xml"/><link rel="icon" type="image/png" href="/favicon.ico"/><title>Bang Commands</title></head><body><h1>Bang Commands</h1>"#).as_str();
 
-    if let Some(bangs) = &app_state.get_config().bangs {
-        html.push_str("<h2>Configured Bangs</h2><table><th>Abbr.</th><th>Trigger</th><th>URL</th>");
-        for bang in bangs {
+    app_state.with_inner(|state| {
+        if let Some(bangs) = &state.config.bangs {
+            html.push_str(
+                "<h2>Configured \
+                 Bangs</h2><table><tr><th>Abbr.</th><th>Trigger</th><th>URL</th></tr>",
+            );
+
+            for bang in bangs {
+                write!(
+                    html,
+                    "<tr><td><strong>{:?}</strong></td><td>{}</td><td>{}</td></tr>",
+                    bang.short_name, bang.trigger, bang.url_template
+                )
+                .expect("Failed to write to HTML string");
+            }
+
+            html.push_str("</table>");
+        }
+
+        html.push_str("<h2>Active Bangs</h2><table><tr><th>Trigger</th><th>URL</th></tr>");
+
+        for (trigger, url_template) in &state.bang_cache {
             write!(
                 html,
-                "<tr><td><strong>{:?}</strong></td><td>{}</td><td>{}</td></tr>",
-                bang.short_name, bang.trigger, bang.url_template
+                "<tr><td><strong>{trigger}</strong></td><td>{url_template}</td></tr>"
             )
             .expect("Failed to write to HTML string");
         }
-        html.push_str("</table>");
-    }
 
-    html.push_str("<h2>Active Bangs</h2><table><th>Trigger</th><th>URL</th>");
-    for (trigger, url_template) in BANG_CACHE.read().iter() {
-        write!(
-            html,
-            "<tr><td><strong>{trigger}</strong></td><td>{url_template}</td></tr>"
-        )
-        .expect("Failed to write to HTML string");
-    }
-    html.push_str("</ul></body></html>");
+        html.push_str("</table>");
+    });
+
+    html.push_str("</body></html>");
     Html(html)
 }
 
@@ -90,12 +102,13 @@ pub async fn opensearch(
 ) -> impl IntoResponse {
     let pkg_name = env!("CARGO_PKG_NAME");
     let pkg_description = env!("CARGO_PKG_DESCRIPTION");
-    let app_config = app_state.get_config();
-    let app_ip = format!("{}:{}", app_config.ip, app_config.port);
-    let host = headers
-        .get(HOST)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or(&app_ip);
+    let host = if let Some(host) = headers.get(HOST).and_then(|host| host.to_str().ok()) {
+        host
+    } else {
+        let (ip, port) = app_state.with_inner(|state| (state.config.ip, state.config.port));
+
+        &SocketAddr::new(ip, port).to_string()
+    };
     let opensearch_xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <OpenSearchDescription
@@ -132,10 +145,8 @@ pub async fn suggestions_proxy(
     );
 
     if let Some(query) = params.query {
-        let suggest_api_url = app_state
-            .get_config()
-            .search_suggestions
-            .replace("{}", &query);
+        let suggest_api_url =
+            app_state.with_inner(|state| state.config.search_suggestions.replace("{}", &query));
 
         match Client::new().get(&suggest_api_url).send().await {
             Ok(response) => {
@@ -161,31 +172,35 @@ pub async fn add_bang(
     Query(params): Query<redirector::bang::Bang>,
     State(app_state): State<AppState>,
 ) -> impl IntoResponse {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-
-    let mut config = app_state.config.write();
-    if let Some(bangs) = &mut config.bangs {
-        append_file_config(params.clone());
-        bangs.push(params.clone());
-        if let Some(mut cache) = BANG_CACHE.try_write() {
-            cache.insert(params.trigger, params.url_template);
-        }
+    let _guard = app_state.lock_config_update().await;
+    if !app_state.with_inner(|state| state.config.bangs.is_some()) {
         return (
-            StatusCode::OK,
-            headers,
-            Json(serde_json::json!({ "status": "success" })),
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "status": "failed" })),
         );
     }
-    drop(config);
+
+    if let Err(e) = append_file_config(params.clone()) {
+        error!("Failed to persist bang command: {e:#}");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "status": "failed" })),
+        );
+    }
+
+    app_state.with_inner_mut(|state| {
+        state
+            .config
+            .bangs
+            .as_mut()
+            .expect("bangs checked under mutation lock")
+            .push(params.clone());
+        state.bang_cache.insert(params.trigger, params.url_template);
+    });
 
     (
-        StatusCode::BAD_REQUEST,
-        headers,
-        Json(serde_json::json!({ "status": "failed" })),
+        StatusCode::OK,
+        Json(serde_json::json!({ "status": "success" })),
     )
 }
 
