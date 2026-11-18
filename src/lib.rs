@@ -8,17 +8,19 @@ use std::borrow::Cow;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use memchr::memchr;
+use memchr::{memchr, memchr_iter};
 use tokio::time::interval;
 use tracing::{debug, error, info, warn};
 
 use crate::bang::Bang;
 use crate::config::AppState;
+const NORMAL_INTERVAL: u64 = 12;
 
-/// Get the bang command from the query.
-/// this is the first '!' that is not preceded by a non-space character and
-/// followed by a space.
+/// Get the first bang token starting at the beginning of the query or after an
+/// ASCII space. The token must contain a character after `!` and ends at the
+/// next ASCII space or the end of the query.
 #[must_use]
+#[inline]
 pub fn get_bang(query: &str) -> Option<&str> {
     let bytes = query.as_bytes();
     let len = bytes.len();
@@ -29,31 +31,26 @@ pub fn get_bang(query: &str) -> Option<&str> {
     }
 
     // Check for bang at start (common case)
-    if bytes[0] == b'!' {
-        let mut end = 1;
-        while end < len && bytes[end] != b' ' {
+    if bytes[0] == b'!' && bytes[1] != b' ' {
+        // Keep short tokens on a scalar path with just one loop bound, then
+        // switch to the vectorized search if the token extends past it.
+        let prefix_end = len.min(16);
+        let mut end = 2;
+        while end < prefix_end && bytes[end] != b' ' {
             end += 1;
         }
-        // Valid bang needs at least one character after '!'
-        if end > 1 {
-            return Some(&query[0..end]);
+        if end == 16 {
+            end = memchr(b' ', &bytes[end..]).map_or(len, |position| end + position);
         }
+        return Some(&query[..end]);
     }
 
-    let mut offset = 0;
-
-    while let Some(pos) = memchr(b'!', &bytes[offset..]) {
-        let i = offset + pos;
-        // must be preceded by a space
-        if i > 0 && bytes[i - 1] == b' ' {
-            // skip if nothing or space right after '!'
-            if i + 1 < len && bytes[i + 1] != b' ' {
-                // find next space (or end of slice)
-                let end = memchr(b' ', &bytes[i + 1..]).map_or(len, |e| i + 1 + e);
-                return Some(&query[i..end]);
-            }
+    for position in memchr_iter(b'!', &bytes[1..]) {
+        let start = position + 1;
+        if bytes[position] == b' ' && start + 1 < len && bytes[start + 1] != b' ' {
+            let end = memchr(b' ', &bytes[start + 1..]).map_or(len, |end| start + 1 + end);
+            return Some(&query[start..end]);
         }
-        offset = i + 1;
     }
 
     None
@@ -62,43 +59,98 @@ pub fn get_bang(query: &str) -> Option<&str> {
 #[must_use]
 pub fn resolve(app_state: &AppState, query: &str) -> String {
     let bang = get_bang(query);
-    let key_lower = bang.map(|bang| bang[1..].to_ascii_lowercase());
-
-    let (url_template, matched_bang) = app_state.with_inner(|state| {
-        if let Some(key) = &key_lower
-            && let Some(template) = state.bang_cache.get(key)
-        {
-            return (template.clone(), bang);
+    let key_lower = bang.map(|bang| {
+        let key = &bang[1..];
+        // A non-short-circuiting reduction can vectorize for long keys
+        let uppercase = key.bytes().fold(0_u8, |mask, byte| {
+            mask | u8::from(byte.is_ascii_uppercase())
+        });
+        if uppercase != 0 {
+            Cow::Owned(key.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(key)
         }
-
-        (state.config.default_search.clone(), None)
     });
 
-    let Some(bang) = matched_bang else {
-        return url_template.replace("{}", &urlencoding::encode(query));
-    };
+    app_state.with_inner(|state| {
+        if let (Some(bang), Some(key)) = (bang, key_lower.as_deref())
+            && let Some(template) = state.bang_cache.get(key)
+        {
+            return render_template(template, search_terms(query, bang), true);
+        }
 
-    let replaced = query.replacen(bang, "", 1);
-    let search_term = replaced.trim();
-    let mut encoded_term = urlencoding::encode(search_term);
+        render_template(&state.config.default_search, [query, ""], false)
+    })
+}
 
-    if encoded_term.contains("%2F") {
-        encoded_term = Cow::from(encoded_term.replace("%2F", "/"));
+/// Return borrowed slices whose concatenation is the trimmed query with the
+/// first occurrence of `bang` removed. The removed occurrence need not be at a
+/// valid bang boundary, matching `replacen`'s first-substring behavior.
+///
+/// # Panics
+/// Panics if `bang` does not occur in `query`.
+fn search_terms<'a>(query: &'a str, bang: &str) -> [&'a str; 2] {
+    let (before, after) = query.split_once(bang).expect("bang occurs in query");
+    let mut before = before.trim_start();
+    let mut after = after.trim_end();
+    // Together these are trim() on the concatenation, without copying it.
+    if before.is_empty() {
+        after = after.trim_start();
     }
-
-    if url_template.contains("{{{s}}}") {
-        return url_template.replace("{{{s}}}", &encoded_term);
+    if after.is_empty() {
+        before = before.trim_end();
     }
+    [before, after]
+}
 
-    let mut result = String::with_capacity(url_template.len() + encoded_term.len());
-    result.push_str(&url_template);
-    result.push_str(&encoded_term);
+/// Render a URL template, encoding the concatenated `terms` directly into the
+/// output.
+///
+/// Bang templates replace every `{{{s}}}` placeholder and preserve slashes in
+/// the terms. If no placeholder exists, the encoded terms are appended instead.
+/// Default-search templates replace every `{}` placeholder, encode slashes, and
+/// remain unchanged if no placeholder exists.
+fn render_template(template: &str, search_terms: [&str; 2], is_bang: bool) -> String {
+    let placeholder = if is_bang { "{{{s}}}" } else { "{}" };
+    // Reserve for the worst-case encoding so ordinary single-placeholder
+    // templates need only the output allocation, including Unicode queries.
+    let mut result =
+        String::with_capacity(template.len() + 3 * (search_terms[0].len() + search_terms[1].len()));
+    let mut end = 0;
+    for (start, matched) in template.match_indices(placeholder) {
+        result.push_str(&template[end..start]);
+        for term in search_terms {
+            append_encoded(&mut result, term, is_bang);
+        }
+        end = start + matched.len();
+    }
+    result.push_str(&template[end..]);
+    if end == 0 && is_bang {
+        for term in search_terms {
+            append_encoded(&mut result, term, true);
+        }
+    }
     result
 }
 
+/// Append the URL-encoded `term` directly to `result`, without an
+/// intermediate encoded string. When `preserve_slashes` is true, leave `/`
+/// unescaped while encoding each slash-delimited segment normally.
+fn append_encoded(result: &mut String, term: &str, preserve_slashes: bool) {
+    if preserve_slashes {
+        let mut parts = term.split('/');
+        urlencoding::Encoded(parts.next().unwrap_or_default()).append_to(result);
+        for part in parts {
+            result.push('/');
+            urlencoding::Encoded(part).append_to(result);
+        }
+    } else {
+        urlencoding::Encoded(term).append_to(result);
+    }
+}
+
 pub async fn periodic_update(app_state: AppState) {
-    const NORMAL_INTERVAL_SECS: u64 = 12 * 60 * 60;
-    let mut update_interval = interval(Duration::from_secs(NORMAL_INTERVAL_SECS));
+    let mut update_interval = interval(Duration::from_hours(NORMAL_INTERVAL));
     let mut backoff_minutes: u8 = 0;
 
     #[expect(
@@ -113,7 +165,7 @@ pub async fn periodic_update(app_state: AppState) {
                 info!("Updated bang commands successfully");
                 if backoff_minutes != 0 {
                     backoff_minutes = 0;
-                    update_interval = interval(Duration::from_secs(NORMAL_INTERVAL_SECS));
+                    update_interval = interval(Duration::from_hours(NORMAL_INTERVAL));
                 }
             },
             Err(e) => {
@@ -133,7 +185,7 @@ pub async fn periodic_update(app_state: AppState) {
 /// If it fails to update the bang cache.
 pub async fn update_bangs(app_state: &AppState, skip_cache: bool) -> Result<()> {
     let cache_path = std::env::temp_dir().join("bang-cache.json");
-    let cache_age_limit = Duration::from_hours(12);
+    let cache_age_limit = Duration::from_hours(NORMAL_INTERVAL);
 
     if !skip_cache
         && let Ok(metadata) = std::fs::metadata(&cache_path)
